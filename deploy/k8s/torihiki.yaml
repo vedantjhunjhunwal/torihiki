@@ -1,0 +1,114 @@
+# Torihiki on Kubernetes (e.g. GKE). Postgres is external (Cloud SQL); the DSN
+# comes from a Secret and connects through the Cloud SQL Auth Proxy sidecar,
+# which handles TLS and IAM so the app speaks plain TCP to localhost.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: torihiki
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: torihiki
+  labels: {app: torihiki}
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  selector:
+    matchLabels: {app: torihiki}
+  template:
+    metadata:
+      labels: {app: torihiki}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: torihiki
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: torihiki}
+      containers:
+        - name: torihiki
+          image: asia-northeast1-docker.pkg.dev/PROJECT/torihiki/torihiki:TAG
+          ports:
+            - {name: http, containerPort: 8080}
+          env:
+            - name: TORIHIKI_DSN
+              valueFrom:
+                secretKeyRef: {name: torihiki-db, key: dsn}
+            - {name: DB_MAX_CONNS, value: "24"}
+            - {name: RECONCILE_AFTER, value: "2m"}
+          resources:
+            requests: {cpu: 250m, memory: 256Mi}
+            limits: {memory: 512Mi}
+          startupProbe:   # index load on boot: allow up to 2 minutes
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop:  # let endpoints update before SIGTERM starts the drain
+              sleep: {seconds: 5}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+        - name: cloud-sql-proxy
+          image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.14.1
+          args: ["--port=5432", "--auto-iam-authn", "PROJECT:asia-northeast1:torihiki"]
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: torihiki
+spec:
+  selector: {app: torihiki}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: torihiki
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels: {app: torihiki}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: torihiki
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: torihiki}
+  minReplicas: 3
+  maxReplicas: 12
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: {type: Utilization, averageUtilization: 65}

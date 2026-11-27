@@ -1,0 +1,42 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: pgpass
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 30
+    env:
+      TORIHIKI_TEST_DSN: postgres://postgres:pgpass@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - name: vet
+        run: go vet ./...
+      - name: unit, functional and e2e tests (race detector)
+        run: go test -race -count=1 ./...
+      - name: search evaluation
+        run: |
+          psql postgres://postgres:pgpass@127.0.0.1:5432/postgres -c "CREATE DATABASE eval"
+          go run ./cmd/searcheval -dsn postgres://postgres:pgpass@127.0.0.1:5432/eval
+
+  image:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - name: build container image
+        run: docker build -t torihiki:${{ github.sha }} .
