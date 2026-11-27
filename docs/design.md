@@ -64,6 +64,20 @@ At production scale the same pipeline would feed Elasticsearch/OpenSearch with a
 morphological analyser (kuromoji/Sudachi). The normalisation, dictionary and versioned-apply logic
 carry over unchanged.
 
+### Making search fast
+
+The first version kept a `map[int32]*acc` of scores per query and sorted every match. Profiling
+`BenchmarkSearch20k` showed map lookups and sorting as the top CPU costs, and the per-query maps as
+almost all allocated memory. The current version:
+
+1. scores into dense arrays indexed by document ordinal, borrowed from a `sync.Pool` and cleared only
+   where the query touched them;
+2. carries the ordinal on each hit, so ranking reads `ix.docs[ord]` instead of `byID[id]`;
+3. keeps the best `offset+limit` hits in a heap, then sorts only those.
+
+Result on 20,000 listings: 2.15 ms → 0.42 ms per query, 9,379 → 66 allocations. A property test
+compares every page and sort order against a full sort.
+
 ## 6. Why a hand-written PostgreSQL driver
 
 The environment this was built in could not download Go modules, so the service uses only the

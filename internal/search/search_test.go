@@ -195,3 +195,26 @@ func TestConcurrentReadsAndWrites(t *testing.T) {
 		t.Fatalf("total %d", r.Total)
 	}
 }
+
+// The top-k heap must return exactly what a full sort would, for every sort
+// order and page.
+func TestTopKMatchesFullSort(t *testing.T) {
+	x := benchIndex(5000)
+	for _, q := range append(benchQueries, "", "camera 黒", "27") {
+		for _, sortBy := range []string{"relevance", "newest", "price_asc", "price_desc"} {
+			full := x.Search(Query{Text: q, Sort: sortBy, Limit: -1})
+			for _, page := range []struct{ off, lim int }{{0, 30}, {30, 30}, {0, 1}, {95, 5}} {
+				got := x.Search(Query{Text: q, Sort: sortBy, Offset: page.off, Limit: page.lim})
+				want := full.Hits[min(page.off, len(full.Hits)):min(page.off+page.lim, len(full.Hits))]
+				if got.Total != full.Total || len(got.Hits) != len(want) {
+					t.Fatalf("%q %s %+v: total %d/%d len %d/%d", q, sortBy, page, got.Total, full.Total, len(got.Hits), len(want))
+				}
+				for i := range want {
+					if got.Hits[i].ID != want[i].ID {
+						t.Fatalf("%q %s %+v: rank %d is %d, want %d", q, sortBy, page, i, got.Hits[i].ID, want[i].ID)
+					}
+				}
+			}
+		}
+	}
+}

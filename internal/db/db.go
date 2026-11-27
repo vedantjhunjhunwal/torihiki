@@ -103,6 +103,21 @@ func Tx(ctx context.Context, d *sql.DB, iso sql.IsolationLevel, fn func(*sql.Tx)
 	return err
 }
 
+// TxValue is Tx for a function that returns a value, so callers do not have
+// to capture results in outer variables (which retries would overwrite).
+func TxValue[T any](ctx context.Context, d *sql.DB, iso sql.IsolationLevel, fn func(*sql.Tx) (T, error)) (T, error) {
+	var out T
+	err := Tx(ctx, d, iso, func(tx *sql.Tx) error {
+		v, err := fn(tx)
+		if err != nil {
+			return err
+		}
+		out = v
+		return nil
+	})
+	return out, err
+}
+
 func once(ctx context.Context, d *sql.DB, iso sql.IsolationLevel, fn func(*sql.Tx) error) (err error) {
 	tx, err := d.BeginTx(ctx, &sql.TxOptions{Isolation: iso})
 	if err != nil {

@@ -1,6 +1,7 @@
 package search
 
 import (
+	"container/heap"
 	"hash/fnv"
 	"math"
 	"sort"
@@ -275,6 +276,7 @@ type Query struct {
 type Hit struct {
 	ID    int64   `json:"id"`
 	Score float64 `json:"score"`
+	ord   int32   // position in ix.docs, so ranking needs no map lookups
 }
 
 // Result is a page of hits.
@@ -282,12 +284,6 @@ type Result struct {
 	Hits    []Hit `json:"hits"`
 	Total   int   `json:"total"`
 	Relaxed bool  `json:"relaxed"` // strict match found nothing; one query term was dropped
-}
-
-type acc struct {
-	score float64
-	terms uint64 // bit i: query term i satisfied
-	hits  []uint8
 }
 
 // Search runs q. Each whitespace-separated query term must match a document
@@ -333,6 +329,40 @@ func (t term) need() int {
 	return int(math.Ceil(0.7 * float64(len(t.tokens))))
 }
 
+// scratch holds per-query accumulators indexed by document ordinal. Reusing
+// them through a sync.Pool removes the per-document map entries and
+// allocations that dominated the profile.
+type scratch struct {
+	score   []float64
+	hits    []uint8 // hits[ord*nTerms+term]
+	touched []int32
+}
+
+var scratchPool = sync.Pool{New: func() any { return new(scratch) }}
+
+func getScratch(nDocs, nTerms int) *scratch {
+	sc := scratchPool.Get().(*scratch)
+	if cap(sc.score) < nDocs {
+		sc.score = make([]float64, nDocs)
+	}
+	sc.score = sc.score[:nDocs]
+	if cap(sc.hits) < nDocs*nTerms {
+		sc.hits = make([]uint8, nDocs*nTerms)
+	}
+	sc.hits = sc.hits[:nDocs*nTerms]
+	sc.touched = sc.touched[:0]
+	return sc
+}
+
+// putScratch zeroes only what this query touched, then returns it.
+func putScratch(sc *scratch, nTerms int) {
+	for _, d := range sc.touched {
+		sc.score[d] = 0
+		clear(sc.hits[int(d)*nTerms : int(d+1)*nTerms])
+	}
+	scratchPool.Put(sc)
+}
+
 func (ix *Index) run(q Query, terms []term, mustMatch int) Result {
 	n := float64(ix.alive)
 	avg := 1.0
@@ -358,14 +388,15 @@ func (ix *Index) run(q Query, terms []term, mustMatch int) Result {
 	if len(terms) == 0 { // browse: filters only
 		for i := range ix.docs {
 			if keep(&ix.docs[i]) {
-				hits = append(hits, Hit{ID: ix.docs[i].id})
+				hits = append(hits, Hit{ID: ix.docs[i].id, ord: int32(i)})
 			}
 		}
 		if q.Sort == "" || q.Sort == "relevance" {
 			q.Sort = "newest"
 		}
 	} else {
-		accs := map[int32]*acc{}
+		nt := len(terms)
+		sc := getScratch(len(ix.docs), nt)
 		for ti, t := range terms {
 			for _, tok := range t.tokens {
 				ps := ix.postings[tok]
@@ -378,68 +409,109 @@ func (ix *Index) run(q Query, terms []term, mustMatch int) Result {
 					if !keep(d) {
 						continue
 					}
-					a := accs[p.doc]
-					if a == nil {
-						a = &acc{hits: make([]uint8, len(terms))}
-						accs[p.doc] = a
+					if sc.score[p.doc] == 0 { // idf and tf are > 0, so 0 means untouched
+						sc.touched = append(sc.touched, p.doc)
 					}
 					tf := float64(p.tf)
-					a.score += idf * tf * (k1 + 1) / (tf + k1*(1-bParam+bParam*float64(d.length)/avg))
-					a.hits[ti]++
+					sc.score[p.doc] += idf * tf * (k1 + 1) / (tf + k1*(1-bParam+bParam*float64(d.length)/avg))
+					if h := &sc.hits[int(p.doc)*nt+ti]; *h < 255 {
+						*h++
+					}
 				}
 			}
 		}
-		for ord, a := range accs {
+		for _, ord := range sc.touched {
 			ok := 0
+			row := sc.hits[int(ord)*nt : int(ord+1)*nt]
 			for ti, t := range terms {
-				if int(a.hits[ti]) >= t.need() {
+				if int(row[ti]) >= t.need() {
 					ok++
 				}
 			}
 			if ok >= mustMatch && ok > 0 {
-				hits = append(hits, Hit{ID: ix.docs[ord].id, Score: math.Round(a.score*1000) / 1000})
+				hits = append(hits, Hit{ID: ix.docs[ord].id, Score: math.Round(sc.score[ord]*1000) / 1000, ord: ord})
 			}
 		}
+		putScratch(sc, nt)
 	}
-	ix.sortHits(hits, q.Sort)
 	total := len(hits)
+	k := len(hits)
+	if q.Limit > 0 {
+		k = min(k, q.Offset+q.Limit)
+	}
+	hits = ix.topK(hits, k, q.Sort)
 	if q.Offset >= len(hits) {
 		hits = nil
 	} else {
-		end := len(hits)
-		if q.Limit > 0 {
-			end = min(end, q.Offset+q.Limit)
-		}
-		hits = hits[q.Offset:end]
+		hits = hits[q.Offset:]
 	}
 	return Result{Hits: hits, Total: total}
 }
 
-func (ix *Index) sortHits(h []Hit, by string) {
-	meta := func(id int64) *doc { return &ix.docs[ix.byID[id]] }
-	sort.Slice(h, func(i, j int) bool {
-		a, b := meta(h[i].ID), meta(h[j].ID)
-		switch by {
+// better reports whether a ranks before b under the given sort.
+func (ix *Index) better(sortBy string) func(a, b Hit) bool {
+	return func(a, b Hit) bool {
+		da, db := &ix.docs[a.ord], &ix.docs[b.ord]
+		switch sortBy {
 		case "newest":
-			if a.created != b.created {
-				return a.created > b.created
+			if da.created != db.created {
+				return da.created > db.created
 			}
 		case "price_asc":
-			if a.price != b.price {
-				return a.price < b.price
+			if da.price != db.price {
+				return da.price < db.price
 			}
 		case "price_desc":
-			if a.price != b.price {
-				return a.price > b.price
+			if da.price != db.price {
+				return da.price > db.price
 			}
 		default:
-			if h[i].Score != h[j].Score {
-				return h[i].Score > h[j].Score
+			if a.Score != b.Score {
+				return a.Score > b.Score
 			}
-			if a.created != b.created {
-				return a.created > b.created
+			if da.created != db.created {
+				return da.created > db.created
 			}
 		}
-		return h[i].ID > h[j].ID
-	})
+		return a.ID > b.ID
+	}
+}
+
+// topK returns the k best hits in rank order. For a page of 30 out of
+// thousands of matches it keeps a size-k heap (O(n log k)) instead of sorting
+// everything (O(n log n)).
+func (ix *Index) topK(h []Hit, k int, sortBy string) []Hit {
+	better := ix.better(sortBy)
+	if k >= len(h)/2 {
+		sort.Slice(h, func(i, j int) bool { return better(h[i], h[j]) })
+		return h[:k]
+	}
+	worstFirst := &hitHeap{better: better}
+	for _, x := range h {
+		if len(worstFirst.h) < k {
+			heap.Push(worstFirst, x)
+		} else if k > 0 && better(x, worstFirst.h[0]) {
+			worstFirst.h[0] = x
+			heap.Fix(worstFirst, 0)
+		}
+	}
+	out := worstFirst.h
+	sort.Slice(out, func(i, j int) bool { return better(out[i], out[j]) })
+	return out
+}
+
+// hitHeap is a heap whose root is the worst of the kept hits.
+type hitHeap struct {
+	h      []Hit
+	better func(a, b Hit) bool
+}
+
+func (x *hitHeap) Len() int           { return len(x.h) }
+func (x *hitHeap) Less(i, j int) bool { return x.better(x.h[j], x.h[i]) }
+func (x *hitHeap) Swap(i, j int)      { x.h[i], x.h[j] = x.h[j], x.h[i] }
+func (x *hitHeap) Push(v any)         { x.h = append(x.h, v.(Hit)) }
+func (x *hitHeap) Pop() any {
+	v := x.h[len(x.h)-1]
+	x.h = x.h[:len(x.h)-1]
+	return v
 }

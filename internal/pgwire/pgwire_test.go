@@ -117,3 +117,19 @@ func TestConcurrentPool(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func BenchmarkQueryRow(b *testing.B) {
+	d := os.Getenv("TORIHIKI_TEST_DSN")
+	if d == "" {
+		b.Skip("TORIHIKI_TEST_DSN not set")
+	}
+	db, _ := sql.Open("pgwire", d)
+	defer db.Close()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		var n int64
+		if err := db.QueryRow(`SELECT $1::bigint + 1`, int64(i)).Scan(&n); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

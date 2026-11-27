@@ -9,6 +9,8 @@
 //	SEED_USERS         create demo users 1..N at startup (default 0)
 //	PSP_LOSE_EVERY     fault injection: lose every n-th PSP response (default 0, off)
 //	PSP_LATENCY_MS     fault injection: add latency to every PSP call (default 0)
+//	DEBUG_ADDR         serve net/http/pprof here, e.g. 127.0.0.1:6060 (default off;
+//	                   keep it off the public interface)
 package main
 
 import (
@@ -17,6 +19,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	_ "net/http/pprof" // registers /debug/pprof on http.DefaultServeMux
 	"os"
 	"os/signal"
 	"strconv"
@@ -110,6 +113,17 @@ func run(log *slog.Logger) error {
 	reg.GaugeFunc("torihiki_outbox_delivered_total", "Outbox events delivered to side-effect handlers.", func() float64 { return float64(relay.Delivered.Load()) })
 	reg.GaugeFunc("torihiki_search_events_applied_total", "Item events applied to this replica's index.", func() float64 { return float64(tailer.Applied.Load()) })
 	reconciled := reg.Counter("torihiki_reconciled_orders_total", "Orders settled by the reconciler.", "result")
+
+	// Profiling lives on its own listener so it is never reachable through the
+	// public Service; the API mux above does not include it.
+	if addr := os.Getenv("DEBUG_ADDR"); addr != "" {
+		go func() {
+			log.Info("pprof listening", "addr", addr)
+			if err := http.ListenAndServe(addr, http.DefaultServeMux); err != nil {
+				log.Warn("pprof", "err", err)
+			}
+		}()
+	}
 
 	// Serve health checks immediately; /readyz turns green once the index is loaded.
 	errc := make(chan error, 1)

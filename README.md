@@ -53,7 +53,7 @@ small `database/sql` driver for the PostgreSQL wire protocol.
 All numbers below were produced by the code in this repository on one 16-vCPU Linux container
 (PostgreSQL 16 on the same host).
 
-**Correctness** — `go test -race ./...`: 30 tests across unit, functional (real PostgreSQL) and end-to-end:
+**Correctness** — `go test -race ./...`: 34 tests across unit, functional (real PostgreSQL) and end-to-end, plus 6 fuzz targets, 3 runnable examples and 6 benchmarks; 83% statement coverage of `internal/`:
 
 | Test | What it shows |
 |---|---|
@@ -79,15 +79,43 @@ graded labels, where titles and queries use independently chosen surface forms:
 
 | system | nDCG@10 | Recall | Precision | zero-result | p50 | p95 |
 |---|---|---|---|---|---|---|
-| SQL `ILIKE` per word | 0.881 | 0.074 | 1.000 | 2.0% | 35.5 ms | 50.8 ms |
-| **Torihiki** | **1.000** | **0.998** | 1.000 | 0.0% | 1.8 ms | 3.3 ms |
-| Torihiki without dictionary | 0.980 | 0.177 | 0.998 | 0.0% | 1.3 ms | 5.3 ms |
+| SQL `ILIKE` per word | 0.881 | 0.074 | 1.000 | 2.0% | 34.5 ms | 51.5 ms |
+| **Torihiki** | **1.000** | **0.998** | 1.000 | 0.0% | 0.41 ms | 0.87 ms |
+| Torihiki without dictionary | 0.980 | 0.177 | 0.998 | 0.0% | 0.28 ms | 0.79 ms |
+
+(Latency re-measured after the profiling work below, on a 2-vCPU container; these queries return every match, not one page.)
 
 Recall is the share of exact-match listings a buyer can reach at all. With `ILIKE`, a listing titled
 `ﾅｲｷ` is invisible to a buyer who typed `ナイキ`; that is a lost sale for the seller. **Caveat:** the catalogue
 is synthetic and every concept in it is in the dictionary, so this measures normalisation and the
 dictionary working as designed, not real-world recall. Real traffic would need a much larger
 dictionary, morphological analysis (e.g. kuromoji) and click data.
+
+## Go engineering notes
+
+- **Profiling-driven optimisation.** `pprof` showed search spending 25% of CPU in map lookups,
+  36% in sorting every match, and allocating ~1 GB over a 3 s benchmark in per-document maps. Fixes:
+  dense per-query score arrays reused through a `sync.Pool` (only touched entries are cleared), document ordinals
+  carried on hits (no map lookups while ranking), and a size-k heap (`container/heap`) for the page
+  instead of sorting all matches. `TestTopKMatchesFullSort` checks the heap returns exactly what a full
+  sort would, for every sort order and page.
+
+  | `BenchmarkSearch20k` (20,000 listings, 2 vCPU) | ns/op | B/op | allocs/op |
+  |---|---|---|---|
+  | before | 2,149,982 | 695,821 | 9,379 |
+  | after | 419,988 | 161,327 | 66 |
+  | | **5.1× faster** | **4.3× less** | **142× fewer** |
+
+- **Fuzzing** (`go test -fuzz`): `Normalize` must be idempotent and emit valid UTF-8; search must respect
+  limits and never return sold items; the wire-protocol parsers (errors, values, DSN, SCRAM server
+  messages) must not panic on any bytes. Each target ran 20–30 s locally (~3.7 M inputs in total) with no failures.
+- **Generics:** `par.Map[T, R]` (bounded worker pool, results in input order, stops on context
+  cancel, never leaks goroutines) and `db.TxValue[T]` (transactions that return a value, safe under retry).
+- **Concurrency:** the reconciler settles orders in parallel through `par.Map`; the race detector runs
+  on every test, including the e2e binary.
+- **Operations:** `DEBUG_ADDR` serves `net/http/pprof` on a separate listener, never on the public port.
+- Other benchmarks: one full purchase saga ≈ 4.8 ms (4 transactions + PSP call); a driver round trip
+  `SELECT $1+1` ≈ 50 µs; `Normalize` ≈ 1.3 µs for a 40-character title.
 
 ## Run it
 
@@ -121,7 +149,8 @@ cmd/torihiki      server: HTTP API, outbox relay, search tailer, reconciler, gra
 cmd/loadgen       load generator
 cmd/searcheval    search evaluation
 internal/pgwire   database/sql driver: wire protocol v3, SCRAM-SHA-256, extended queries, cancellation
-internal/db       migrations (advisory-locked), transactions with retry on 40001/40P01
+internal/db       migrations (advisory-locked), transactions with retry on 40001/40P01, generic TxValue
+internal/par      generic bounded worker pool
 internal/market   listing, purchase saga, ship/receive/cancel, reconciler, audit
 internal/psp      stand-in payment provider: idempotent charges, lookup, intent cancel, fault injection
 internal/outbox   at-least-once relay (FOR UPDATE SKIP LOCKED) for side effects

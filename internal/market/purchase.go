@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/vedantjhunjhunwal/torihiki/internal/db"
+	"github.com/vedantjhunjhunwal/torihiki/internal/par"
 	"github.com/vedantjhunjhunwal/torihiki/internal/psp"
 )
 
@@ -296,19 +297,27 @@ func (s *Service) Reconcile(ctx context.Context, olderThan time.Duration) (paid,
 		todo = append(todo, p)
 	}
 	rows.Close()
-	for _, p := range todo {
+	// Each order is independent (its own row lock and PSP key), so settle them
+	// concurrently; the bound keeps PSP calls and DB connections in check.
+	results, errs := par.Map(ctx, todo, 8, func(ctx context.Context, p pending) (string, error) {
 		st, err := s.PSP.CancelIntent(ctx, p.ref)
 		if err != nil {
-			continue // try again next round
+			return "", err // try again next round
 		}
 		if st == psp.Captured {
-			if _, err := s.markPaid(ctx, p.id); err == nil {
-				paid++
-			}
-		} else {
-			if _, err := s.cancelPending(ctx, p.id, "payment_timeout"); err == nil {
-				cancelled++
-			}
+			_, err = s.markPaid(ctx, p.id)
+			return "paid", err
+		}
+		_, err = s.cancelPending(ctx, p.id, "payment_timeout")
+		return "cancelled", err
+	})
+	for i, r := range results {
+		switch {
+		case errs[i] != nil:
+		case r == "paid":
+			paid++
+		case r == "cancelled":
+			cancelled++
 		}
 	}
 	return paid, cancelled, nil

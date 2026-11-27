@@ -12,28 +12,26 @@ import (
 
 // Ship marks a paid order as shipped. Only the seller may ship.
 func (s *Service) Ship(ctx context.Context, sellerID, orderID int64) (Order, error) {
-	var o Order
-	err := db.Tx(ctx, s.DB, sql.LevelReadCommitted, func(tx *sql.Tx) error {
-		var err error
-		if o, err = loadOrder(ctx, tx, orderID, true); err != nil {
-			return err
+	return db.TxValue(ctx, s.DB, sql.LevelReadCommitted, func(tx *sql.Tx) (Order, error) {
+		o, err := loadOrder(ctx, tx, orderID, true)
+		if err != nil {
+			return Order{}, err
 		}
 		if o.SellerID != sellerID {
 			if o.BuyerID == sellerID {
-				return ErrForbidden
+				return Order{}, ErrForbidden
 			}
-			return ErrNotFound
+			return Order{}, ErrNotFound
 		}
 		if o.Status != "paid" {
-			return fmt.Errorf("%w: order is %s, only paid orders can be shipped", ErrConflict, o.Status)
+			return Order{}, fmt.Errorf("%w: order is %s, only paid orders can be shipped", ErrConflict, o.Status)
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE orders SET status = 'shipped', updated_at = now() WHERE id = $1`, o.ID); err != nil {
-			return err
+			return Order{}, err
 		}
 		o.Status = "shipped"
-		return emit(ctx, tx, "order.shipped", o.ID, o)
+		return o, emit(ctx, tx, "order.shipped", o.ID, o)
 	})
-	return o, err
 }
 
 // Receive completes the order when the buyer confirms receipt and rates the
