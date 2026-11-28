@@ -404,12 +404,13 @@ func (t *tx) Rollback() error {
 
 // watch makes a blocked socket read return when ctx is cancelled. Postgres
 // state is unknown after that, so the connection is marked bad and discarded.
+//
+// The socket deadline is set only after ctx is done, never to ctx's own
+// deadline: otherwise the socket can time out a moment before the context
+// reports DeadlineExceeded, and callers would see a raw i/o timeout.
 func (c *conn) watch(ctx context.Context) func() {
 	if ctx.Done() == nil {
 		return func() {}
-	}
-	if dl, ok := ctx.Deadline(); ok {
-		_ = c.nc.SetDeadline(dl)
 	}
 	stop := make(chan struct{})
 	done := make(chan struct{})
@@ -458,6 +459,10 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 func ctxErr(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	var ne net.Error
+	if dl, ok := ctx.Deadline(); ok && errors.As(err, &ne) && ne.Timeout() && !time.Now().Before(dl) {
+		return context.DeadlineExceeded
 	}
 	return err
 }
