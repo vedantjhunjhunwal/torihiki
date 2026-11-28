@@ -1,5 +1,7 @@
 # Torihiki (取引)
 
+[![ci](https://github.com/vedantjhunjhunwal/torihiki/actions/workflows/ci.yml/badge.svg)](https://github.com/vedantjhunjhunwal/torihiki/actions/workflows/ci.yml)
+
 **The purchase and search backend of a C2C marketplace, in Go, with exactly-once payments, an escrow ledger and Japanese-aware search.**
 
 In a C2C marketplace every listing is one of a kind, so the two things that must never go wrong are
@@ -162,5 +164,6 @@ test/e2e          end-to-end test against the built binary
 docs/design.md    design decisions and trade-offs
 ```
 
-The Dockerfile and Kubernetes manifests have not been built or applied in the environment where
-the numbers above were measured; CI builds the image.
+CI (GitHub Actions) runs gofmt, vet, every test under the race detector against PostgreSQL 16, the
+search evaluation, and builds the container image. The Kubernetes manifests are written for GKE but
+have not been applied to a cluster.
